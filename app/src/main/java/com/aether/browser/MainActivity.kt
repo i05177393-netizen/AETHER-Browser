@@ -1,15 +1,20 @@
 package com.aether.browser
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.app.DownloadManager
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -45,10 +50,15 @@ class MainActivity : AppCompatActivity() {
     private var currentTabIndex = 0
     private val blockedCount = AtomicInteger(0)
 
+    private var defaultUserAgent: String = ""
+    private val safariUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
     private var isLiquidGlass = true
     private var isAdBlockOn = true
     private var isBgPlayOn = true
     private var useGoogleSearch = true
+    private var isSafariMode = false
 
     class AetherWebView(context: Context, var bgPlayEnabled: Boolean = true) : WebView(context) {
         override fun onWindowVisibilityChanged(visibility: Int) {
@@ -85,11 +95,13 @@ class MainActivity : AppCompatActivity() {
             navigationBarColor = Color.parseColor("#080C16")
         }
 
+        defaultUserAgent = WebSettings.getDefaultUserAgent(this)
         prefs = getSharedPreferences("aether_prefs", Context.MODE_PRIVATE)
         isLiquidGlass = prefs.getBoolean("liquid_glass", true)
         isAdBlockOn = prefs.getBoolean("ad_block", true)
         isBgPlayOn = prefs.getBoolean("bg_play", true)
         useGoogleSearch = prefs.getBoolean("use_google", true)
+        isSafariMode = prefs.getBoolean("safari_mode", false)
 
         rootFrame = FrameLayout(this)
 
@@ -163,7 +175,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#34D399"))
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(5), dp(4), dp(5), dp(4))
         }
 
         urlInput = EditText(this).apply {
@@ -180,7 +192,7 @@ class MainActivity : AppCompatActivity() {
                 1f
             ).apply {
                 marginStart = dp(4)
-                marginEnd = dp(6)
+                marginEnd = dp(5)
             }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO) {
@@ -191,11 +203,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val ytBtn = makeChipBtn("YT") { loadInput("https://m.youtube.com") }
+        val dlBtn = makeChipBtn("⬇") { openDownloads() }
         val wipeBtn = makeChipBtn("🧹") { panicWipe() }
 
         topBar.addView(shieldText)
         topBar.addView(urlInput)
         topBar.addView(ytBtn)
+        topBar.addView(dlBtn)
         topBar.addView(wipeBtn)
     }
 
@@ -234,7 +248,6 @@ class MainActivity : AppCompatActivity() {
             currentWebView()?.let { loadHomePage(it) }
         }
 
-        // Chrome + Safari Style Tab Pill Icon
         val tabWrapper = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
             setOnClickListener { showTabsPanel() }
@@ -300,6 +313,10 @@ class MainActivity : AppCompatActivity() {
         wv.loadUrl(getHomeUrl())
     }
 
+    private fun applyUserAgent(wv: WebView) {
+        wv.settings.userAgentString = if (isSafariMode) safariUserAgent else defaultUserAgent
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun createNewTab(url: String) {
         val wv = AetherWebView(this, isBgPlayOn).apply {
@@ -320,11 +337,42 @@ class MainActivity : AppCompatActivity() {
             builtInZoomControls = true
             displayZoomControls = false
             mediaPlaybackRequiresUserGesture = false
+            setSupportMultipleWindows(false)
+            javaScriptCanOpenWindowsAutomatically = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         }
+        applyUserAgent(wv)
 
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(wv, false)
+        }
+
+        // Direct File & APK Download Listener
+        wv.setDownloadListener { downloadUrl, userAgent, contentDisposition, mimeType, _ ->
+            startDownload(downloadUrl, userAgent, contentDisposition, mimeType)
+        }
+
+        // Long-Press Image Download
+        wv.setOnLongClickListener {
+            val result = wv.hitTestResult
+            if (result.type == WebView.HitTestResult.IMAGE_TYPE ||
+                result.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+            ) {
+                val imgUrl = result.extra
+                if (!imgUrl.isNullOrEmpty() && (imgUrl.startsWith("http://") || imgUrl.startsWith("https://"))) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Download Image")
+                        .setMessage("Is photo ko phone me download karein?")
+                        .setPositiveButton("Download") { _, _ ->
+                            startDownload(imgUrl, wv.settings.userAgentString, null, "image/*")
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                    return@setOnLongClickListener true
+                }
+            }
+            false
         }
 
         wv.webChromeClient = object : WebChromeClient() {
@@ -337,6 +385,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val target = request?.url?.toString() ?: return false
+                if (target.startsWith("http://") || target.startsWith("https://")) {
+                    return false
+                }
+                return try {
+                    val intent = Intent.parseUri(target, Intent.URI_INTENT_SCHEME)
+                    startActivity(intent)
+                    true
+                } catch (_: Exception) {
+                    true
+                }
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -366,6 +431,44 @@ class MainActivity : AppCompatActivity() {
         wv.loadUrl(url)
     }
 
+    private fun startDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
+        try {
+            if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                Toast.makeText(this, "Direct download link nahi hai", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                if (!mimeType.isNullOrEmpty()) setMimeType(mimeType)
+                val cookies = CookieManager.getInstance().getCookie(url)
+                if (!cookies.isNullOrEmpty()) addRequestHeader("cookie", cookies)
+                if (!userAgent.isNullOrEmpty()) addRequestHeader("User-Agent", userAgent)
+                setTitle(fileName)
+                setDescription("AETHER se download ho raha hai...")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            }
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(this, "Downloading: $fileName", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Download error: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openDownloads() {
+        try {
+            startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+        } catch (_: Exception) {
+            Toast.makeText(this, "Phone ke File Manager > Downloads me dekhein", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun injectPageEnhancements(view: WebView?) {
         val bgScript = if (isBgPlayOn) """
             try {
@@ -385,16 +488,20 @@ class MainActivity : AppCompatActivity() {
                     var ad = document.querySelector('.ad-showing');
                     var video = document.querySelector('video');
                     if (ad && video && !isNaN(video.duration)) {
-                        video.muted = true;
-                        video.currentTime = video.duration;
+                        if (!video.muted) { video.muted = true; window.__aetherMutedAd = true; }
+                        if (video.duration > 0) video.currentTime = video.duration;
+                    } else if (!ad && video && window.__aetherMutedAd) {
+                        video.muted = false;
+                        window.__aetherMutedAd = false;
                     }
                     var skip = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
                     if (skip) skip.click();
-                }, 500);
+                }, 400);
             }
         """ else ""
 
-        val glassCss = "header,nav,.mobile-topbar-header,ytm-mobile-topbar-renderer,ytm-pivot-bar-renderer,form[role=\"search\"],.RNNXgb,.sfbg,.g,.MjjYud,ytm-rich-item-renderer,ytm-compact-video-renderer,ytm-video-with-context-renderer,.ytm-autonav-bar,.chip-bar-contents{backdrop-filter:blur(20px) saturate(180%)!important;-webkit-backdrop-filter:blur(20px) saturate(180%)!important;border-radius:18px!important;border:1px solid rgba(255,255,255,0.14)!important;box-shadow:0 8px 24px rgba(0,0,0,0.28)!important;}ytm-mobile-topbar-renderer,ytm-pivot-bar-renderer{background:rgba(15,23,42,0.65)!important;}ytm-rich-item-renderer,ytm-video-with-context-renderer{margin:8px!important;padding:6px!important;background:rgba(30,41,59,0.42)!important;}img,video,.video-thumbnail-container-large{border-radius:14px!important;}"
+        // Clean Liquid Glass CSS (Google 3-line menu & 9-dots Apps menu overlap bug completely fixed)
+        val glassCss = "ytm-pivot-bar-renderer{backdrop-filter:blur(18px) saturate(170%)!important;-webkit-backdrop-filter:blur(18px) saturate(170%)!important;background:rgba(15,23,42,0.75)!important;border-top:1px solid rgba(255,255,255,0.14)!important;}ytm-mobile-topbar-renderer{background:rgba(15,23,42,0.82)!important;border-bottom:1px solid rgba(255,255,255,0.12)!important;}ytm-rich-item-renderer,ytm-video-with-context-renderer{margin:8px!important;padding:6px!important;border-radius:18px!important;background:rgba(30,41,59,0.45)!important;border:1px solid rgba(255,255,255,0.12)!important;}img,video,.video-thumbnail-container-large{border-radius:14px!important;}.RNNXgb{border-radius:26px!important;background:rgba(30,41,59,0.78)!important;border:1px solid rgba(56,189,248,0.35)!important;box-shadow:0 6px 18px rgba(0,0,0,0.25)!important;}"
 
         val glassScript = if (isLiquidGlass) """
             var gStyle = document.getElementById('aether-glass-style') || document.createElement('style');
@@ -449,7 +556,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "✨ AETHER Liquid Settings"
+            text = "✨ AETHER Settings"
             setTextColor(Color.WHITE)
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
@@ -457,11 +564,18 @@ class MainActivity : AppCompatActivity() {
         }
         card.addView(title)
 
-        card.addView(makeSwitchRow("💧 Liquid Glass (App + Sites)", isLiquidGlass) { checked ->
+        card.addView(makeSwitchRow("💧 Liquid Glass UI", isLiquidGlass) { checked ->
             isLiquidGlass = checked
             prefs.edit().putBoolean("liquid_glass", checked).apply()
             applyTheme()
             tabs.forEach { injectPageEnhancements(it) }
+        })
+
+        card.addView(makeSwitchRow("🧭 iPhone Safari Mode", isSafariMode) { checked ->
+            isSafariMode = checked
+            prefs.edit().putBoolean("safari_mode", checked).apply()
+            tabs.forEach { applyUserAgent(it) }
+            currentWebView()?.reload()
         })
 
         card.addView(makeSwitchRow("🛡️ Ad-Blocker & YT Skip", isAdBlockOn) { checked ->
@@ -480,12 +594,24 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("use_google", checked).apply()
         })
 
+        val downloadsBtn = makeGlassBtn("📂 Open Downloads (Install APKs)") {
+            hideOverlay()
+            openDownloads()
+        }.apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        card.addView(downloadsBtn)
+
         val closeBtn = makeGlassBtn("Done") { hideOverlay() }.apply {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(16) }
+            ).apply { topMargin = dp(10) }
         }
         card.addView(closeBtn)
 
@@ -654,7 +780,7 @@ class MainActivity : AppCompatActivity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(10))
+            setPadding(0, dp(9), 0, dp(9))
             val tv = TextView(this@MainActivity).apply {
                 text = label
                 setTextColor(Color.parseColor("#F1F5F9"))
@@ -695,11 +821,11 @@ class MainActivity : AppCompatActivity() {
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             background = makePillDrawable("#2638BDF8", "#5538BDF8", 16)
-            setPadding(dp(9), dp(5), dp(9), dp(5))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(5) }
+            ).apply { marginStart = dp(4) }
             setOnClickListener { onClick() }
         }
         applySpringTouch(btn)
