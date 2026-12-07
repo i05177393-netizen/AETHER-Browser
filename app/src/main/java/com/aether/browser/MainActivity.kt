@@ -823,7 +823,7 @@ class MainActivity : AppCompatActivity() {
         cb?.onCustomViewHidden()
     }
 
-    private fun setImmersive(on: Boolean) {
+    override fun setImmersive(on: Boolean) {
         val c = WindowInsetsControllerCompat(window, window.decorView)
         if (on) {
             c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
