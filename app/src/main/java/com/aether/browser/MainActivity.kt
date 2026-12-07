@@ -557,7 +557,7 @@ class MainActivity : AppCompatActivity() {
                         .setTitle("Download Image")
                         .setMessage("Is photo ko phone me download karein?")
                         .setPositiveButton("Download") { _, _ ->
-                            startDownload(imgUrl, wv.settings.userAgentString, null, "image/*")
+                         startDownload(imgUrl, wv.settings.userAgentString, null, null)   
                         }
                         .setNegativeButton("Cancel", null)
                         .show()
