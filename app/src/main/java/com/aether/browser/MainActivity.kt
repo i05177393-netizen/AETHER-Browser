@@ -113,7 +113,38 @@ class MainActivity : AppCompatActivity() {
                 toast("Download ke liye storage permission chahiye")
             }
         }
+    // Website permissions (camera / mic)
+    private var pendingWebRequest: PermissionRequest? = null
+    private var pendingWebResources: Array<String> = emptyArray()
+    private val webPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            val req = pendingWebRequest
+            pendingWebRequest = null
+            if (req != null) {
+                val ok = pendingWebResources.filter { res ->
+                    when (res) {
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                            results[Manifest.permission.CAMERA] == true
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                            results[Manifest.permission.RECORD_AUDIO] == true
+                        else -> false
+                    }
+                }.toTypedArray()
+                if (ok.isNotEmpty()) req.grant(ok) else req.deny()
+            }
+        }
 
+    // Website permissions (location)
+    private var pendingGeoOrigin: String? = null
+    private var pendingGeoCallback: GeolocationPermissions.Callback? = null
+    private val geoPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            val cb = pendingGeoCallback
+            val origin = pendingGeoOrigin
+            pendingGeoCallback = null
+            pendingGeoOrigin = null
+            cb?.invoke(origin, results.values.any { it }, false)
+        }
     class AetherWebView(context: Context, var bgPlayEnabled: Boolean = true) : WebView(context) {
         override fun onWindowVisibilityChanged(visibility: Int) {
             if (bgPlayEnabled) {
