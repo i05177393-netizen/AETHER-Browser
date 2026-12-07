@@ -852,7 +852,7 @@ class MainActivity : AppCompatActivity() {
     private fun injectPageEnhancements(view: WebView?) {
         if (view == null) return
 
-        val bgScript = if (isBgPlayOn) """
+        val bgScript = if (isBgPlayOn && !isSafariMode) """
             (function(){
               if (window.__aetherBg) return;
               window.__aetherBg = true;
@@ -866,7 +866,7 @@ class MainActivity : AppCompatActivity() {
             })();
         """ else ""
 
-        val adScript = if (isAdBlockOn) """
+        val adScript = if (isAdBlockOn && !isSafariMode) """
             (function(){
               var st = document.getElementById('aether-ad-style') || document.createElement('style');
               st.id = 'aether-ad-style';
