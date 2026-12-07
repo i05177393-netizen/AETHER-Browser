@@ -808,7 +808,7 @@ class MainActivity : AppCompatActivity() {
         fullscreenContainer.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
         fullscreenContainer.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
-        setImmersive(true)
+        setFullscreenMode(true) 
     }
 
     private fun exitFullscreen() {
@@ -819,11 +819,11 @@ class MainActivity : AppCompatActivity() {
         fullscreenContainer.removeAllViews()
         fullscreenContainer.visibility = View.GONE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        setImmersive(false)
+        setFullscreenMode(false)
         cb?.onCustomViewHidden()
     }
 
-    override fun setImmersive(on: Boolean) {
+    private fun setFullscreenMode(on: Boolean) {
         val c = WindowInsetsControllerCompat(window, window.decorView)
         if (on) {
             c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
