@@ -1,11 +1,15 @@
 package com.aether.browser
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.RenderEffect
 import android.graphics.Shader
@@ -15,20 +19,36 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Message
+import android.text.TextUtils
+import android.util.Patterns
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.WindowManager
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.*
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.io.ByteArrayInputStream
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+        private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+        private const val BG = "#080C16"
+    }
 
     private lateinit var prefs: SharedPreferences
     private lateinit var rootFrame: FrameLayout
@@ -45,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsBtn: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var overlayPanel: FrameLayout
+    private lateinit var fullscreenContainer: FrameLayout
 
     private val tabs = mutableListOf<AetherWebView>()
     private var currentTabIndex = 0
@@ -55,10 +76,43 @@ class MainActivity : AppCompatActivity() {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     private var isLiquidGlass = true
-    private var isAdBlockOn = true
+    @Volatile private var isAdBlockOn = true
     private var isBgPlayOn = true
     private var useGoogleSearch = true
     private var isSafariMode = false
+
+    // Fullscreen video state
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+    // File upload state
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private val fileChooserLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+            fileCallback?.onReceiveValue(uris)
+            fileCallback = null
+        }
+
+    // Download permission state (Android 9 and below only)
+    private class PendingDownload(
+        val url: String,
+        val userAgent: String?,
+        val contentDisposition: String?,
+        val mimeType: String?
+    )
+
+    private var pendingDownload: PendingDownload? = null
+    private val storagePermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val p = pendingDownload
+            pendingDownload = null
+            if (granted && p != null) {
+                enqueueDownload(p.url, p.userAgent, p.contentDisposition, p.mimeType)
+            } else {
+                toast("Download ke liye storage permission chahiye")
+            }
+        }
 
     class AetherWebView(context: Context, var bgPlayEnabled: Boolean = true) : WebView(context) {
         override fun onWindowVisibilityChanged(visibility: Int) {
@@ -70,32 +124,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Removed: googletagmanager.com, connect.facebook.net, imasdk.googleapis.com
+    // (they break logins, video players and many normal pages)
     private val adHosts = setOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
-        "google-analytics.com", "googletagmanager.com", "adservice.google.com",
+        "google-analytics.com", "adservice.google.com",
         "pagead2.googlesyndication.com", "adnxs.com", "taboola.com",
-        "outbrain.com", "amazon-adsystem.com", "connect.facebook.net",
+        "outbrain.com", "amazon-adsystem.com",
         "criteo.com", "pubmatic.com", "rubiconproject.com", "openx.net",
         "moatads.com", "scorecardresearch.com", "quantserve.com",
         "popads.net", "propellerads.com", "adcolony.com", "unityads.unity3d.com",
-        "ads.youtube.com", "imasdk.googleapis.com", "media.net"
+        "ads.youtube.com", "media.net"
     )
 
+    // Removed the generic "/ads/" keyword (it blocked normal site content)
     private val adKeywords = listOf(
-        "/pagead/", "/ads/", "/adserver", "doubleclick", "googlesyndication", "banner_ad"
+        "/pagead/", "/adserver", "doubleclick", "googlesyndication", "banner_ad"
     )
 
-    @SuppressLint("SetJavaScriptEnabled")
+    // ───────────────────────── Lifecycle ─────────────────────────
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.apply {
-            addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-            statusBarColor = Color.parseColor("#080C16")
-            navigationBarColor = Color.parseColor("#080C16")
-        }
+        setupSystemBars()
 
+        // "; wv" hata do, warna Google login "browser not secure" bolta hai
         defaultUserAgent = WebSettings.getDefaultUserAgent(this)
+            .replace("; wv", "")
+            .replace(Regex("Version/\\d+\\.\\d+\\s"), "")
+
         prefs = getSharedPreferences("aether_prefs", Context.MODE_PRIVATE)
         isLiquidGlass = prefs.getBoolean("liquid_glass", true)
         isAdBlockOn = prefs.getBoolean("ad_block", true)
@@ -103,25 +161,27 @@ class MainActivity : AppCompatActivity() {
         useGoogleSearch = prefs.getBoolean("use_google", true)
         isSafariMode = prefs.getBoolean("safari_mode", false)
 
-        rootFrame = FrameLayout(this)
+        rootFrame = FrameLayout(this).apply { setBackgroundColor(Color.parseColor(BG)) }
+
+        // Android 15 edge-to-edge fix: status bar, nav bar aur keyboard ke hisaab se padding
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
 
         mainLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
+            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
         }
 
         buildTopGlassBar()
         buildProgressBar()
 
         webContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+            layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
         }
 
         buildBottomGlassDock()
@@ -137,24 +197,74 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { hideOverlay() }
         }
 
+        fullscreenContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.BLACK)
+        }
+
         rootFrame.addView(mainLayout)
         rootFrame.addView(overlayPanel)
+        rootFrame.addView(fullscreenContainer, FrameLayout.LayoutParams(MATCH, MATCH))
         setContentView(rootFrame)
+        ViewCompat.requestApplyInsets(rootFrame)
 
         applyTheme()
         createNewTab(getHomeUrl())
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (overlayPanel.visibility == View.VISIBLE) {
-                    hideOverlay()
-                } else {
-                    val wv = currentWebView()
-                    if (wv != null && wv.canGoBack()) wv.goBack() else finish()
+                when {
+                    customView != null -> exitFullscreen()
+                    overlayPanel.visibility == View.VISIBLE -> hideOverlay()
+                    else -> {
+                        val wv = currentWebView()
+                        when {
+                            wv != null && wv.canGoBack() -> wv.goBack()
+                            wv != null && tabs.size > 1 -> closeTab(wv)
+                            else -> finish()
+                        }
+                    }
                 }
             }
         })
     }
+
+    override fun onPause() {
+        super.onPause()
+        CookieManager.getInstance().flush()
+        if (!isBgPlayOn) tabs.forEach { it.onPause() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        tabs.forEach { it.onResume() }
+    }
+
+    override fun onDestroy() {
+        fileCallback?.onReceiveValue(null)
+        fileCallback = null
+        customViewCallback?.onCustomViewHidden()
+        customView = null
+        tabs.toList().forEach { destroyWebView(it) }
+        tabs.clear()
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setupSystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+    }
+
+    // ───────────────────────── UI building ─────────────────────────
 
     private fun buildTopGlassBar() {
         topBar = LinearLayout(this).apply {
@@ -162,10 +272,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(7), dp(10), dp(7))
             elevation = dp(8).toFloat()
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply {
                 setMargins(dp(12), dp(10), dp(12), dp(6))
             }
         }
@@ -185,12 +292,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(7), dp(12), dp(7))
             textSize = 14f
             isSingleLine = true
+            setSelectAllOnFocus(true)
             imeOptions = EditorInfo.IME_ACTION_GO
-            layoutParams = LinearLayout.LayoutParams(
-                0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                1f
-            ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f).apply {
                 marginStart = dp(4)
                 marginEnd = dp(5)
             }
@@ -217,10 +321,7 @@ class MainActivity : AppCompatActivity() {
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(2)
-            )
+            layoutParams = LinearLayout.LayoutParams(MATCH, dp(2))
         }
     }
 
@@ -230,10 +331,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(6), dp(8), dp(6))
             elevation = dp(10).toFloat()
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply {
                 setMargins(dp(14), dp(6), dp(14), dp(10))
             }
         }
@@ -264,9 +362,7 @@ class MainActivity : AppCompatActivity() {
         tabWrapper.addView(tabCountBtn)
         applySpringTouch(tabWrapper)
 
-        settingsBtn = makeDockButton("⚙", 20f) {
-            showSettingsPanel()
-        }
+        settingsBtn = makeDockButton("⚙", 20f) { showSettingsPanel() }
 
         bottomDock.addView(backBtn)
         bottomDock.addView(forwardBtn)
@@ -288,6 +384,31 @@ class MainActivity : AppCompatActivity() {
         return btn
     }
 
+    private fun makeChipBtn(label: String, onClick: () -> Unit): TextView {
+        val btn = TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = makePillDrawable("#1AFFFFFF", "#33FFFFFF", 14)
+            layoutParams = LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(3) }
+            setOnClickListener { onClick() }
+        }
+        applySpringTouch(btn)
+        return btn
+    }
+
+    private fun makePillDrawable(fillHex: String, strokeHex: String, radiusDp: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(Color.parseColor(fillHex))
+            setStroke(dp(1), Color.parseColor(strokeHex))
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun applySpringTouch(view: View) {
         view.setOnTouchListener { v, event ->
@@ -300,6 +421,23 @@ class MainActivity : AppCompatActivity() {
             false
         }
     }
+
+    private fun applyTheme() {
+        val fill = if (isLiquidGlass) "#26FFFFFF" else "#FF111827"
+        val stroke = if (isLiquidGlass) "#40FFFFFF" else "#FF1F2937"
+        topBar.background = makePillDrawable(fill, stroke, 22)
+        bottomDock.background = makePillDrawable(fill, stroke, 26)
+        urlInput.background = makePillDrawable("#1AFFFFFF", "#26FFFFFF", 16)
+        progressBar.progressTintList = ColorStateList.valueOf(Color.parseColor("#34D399"))
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun toast(msg: String, long: Boolean = false) {
+        Toast.makeText(this, msg, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+    }
+
+    // ───────────────────────── Tabs ─────────────────────────
 
     private fun currentWebView(): AetherWebView? {
         return if (tabs.isNotEmpty() && currentTabIndex in tabs.indices) tabs[currentTabIndex] else null
@@ -317,19 +455,69 @@ class MainActivity : AppCompatActivity() {
         wv.settings.userAgentString = if (isSafariMode) safariUserAgent else defaultUserAgent
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun createNewTab(url: String) {
+    private fun createNewTab(url: String?): AetherWebView {
         val wv = AetherWebView(this, isBgPlayOn).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-            setBackgroundColor(Color.parseColor("#080C16"))
+            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
+            setBackgroundColor(Color.parseColor(BG))
+            visibility = View.GONE
         }
+        configureWebView(wv)
+        tabs.add(wv)
+        webContainer.addView(wv)
+        switchToTab(tabs.size - 1)
+        if (url != null) wv.loadUrl(url)
+        return wv
+    }
 
+    private fun switchToTab(index: Int) {
+        if (index !in tabs.indices) return
+        currentTabIndex = index
+        // Detach nahi karte, sirf hide: background tab me music/video chalta rahe
+        tabs.forEachIndexed { i, w -> w.visibility = if (i == index) View.VISIBLE else View.GONE }
+        val wv = tabs[index]
+        wv.requestFocus()
+        urlInput.setText(wv.url ?: "")
+        urlInput.clearFocus()
+        progressBar.visibility = View.GONE
+        tabCountBtn.text = tabs.size.toString()
+    }
+
+    private fun closeTab(wv: AetherWebView) {
+        val idx = tabs.indexOf(wv)
+        if (idx < 0) return
+        val wasCurrent = idx == currentTabIndex
+        tabs.removeAt(idx)
+        webContainer.removeView(wv)
+        destroyWebView(wv)
+        if (tabs.isEmpty()) {
+            createNewTab(getHomeUrl())
+            return
+        }
+        val newIndex = when {
+            wasCurrent -> maxOf(0, idx - 1)
+            idx < currentTabIndex -> currentTabIndex - 1
+            else -> currentTabIndex
+        }
+        switchToTab(newIndex)
+    }
+
+    private fun destroyWebView(wv: WebView) {
+        try {
+            wv.stopLoading()
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
+        } catch (_: Exception) {
+        }
+    }
+
+    // ───────────────────────── WebView setup ─────────────────────────
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView(wv: AetherWebView) {
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            @Suppress("DEPRECATION")
             databaseEnabled = true
             useWideViewPort = true
             loadWithOverviewMode = true
@@ -337,9 +525,13 @@ class MainActivity : AppCompatActivity() {
             builtInZoomControls = true
             displayZoomControls = false
             mediaPlaybackRequiresUserGesture = false
-            setSupportMultipleWindows(false)
-            javaScriptCanOpenWindowsAutomatically = true
+            // Popups: sirf user-gesture wale new tab me khulenge (onCreateWindow)
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            // Security hardening
+            allowFileAccess = false
+            allowContentAccess = false
         }
         applyUserAgent(wv)
 
@@ -382,6 +574,61 @@ class MainActivity : AppCompatActivity() {
                     progressBar.progress = newProgress
                 }
             }
+
+            // Fullscreen video
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                enterFullscreen(view, callback)
+            }
+
+            override fun onHideCustomView() {
+                exitFullscreen()
+            }
+
+            // File upload
+            override fun onShowFileChooser(
+                webView: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                params: FileChooserParams?
+            ): Boolean {
+                fileCallback?.onReceiveValue(null)
+                if (callback == null || params == null) {
+                    callback?.onReceiveValue(null)
+                    fileCallback = null
+                    return false
+                }
+                fileCallback = callback
+                return try {
+                    fileChooserLauncher.launch(params.createIntent())
+                    true
+                } catch (_: Exception) {
+                    fileCallback?.onReceiveValue(null)
+                    fileCallback = null
+                    toast("File picker nahi khul paya")
+                    false
+                }
+            }
+
+            // window.open() popups: sirf jab user ne click kiya ho
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                if (!isUserGesture || resultMsg == null) return false
+                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                transport.webView = createNewTab(null)
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                (window as? AetherWebView)?.let { w -> webContainer.post { closeTab(w) } }
+            }
         }
 
         wv.webViewClient = object : WebViewClient() {
@@ -389,47 +636,225 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                val target = request?.url?.toString() ?: return false
-                if (target.startsWith("http://") || target.startsWith("https://")) {
-                    return false
-                }
-                return try {
-                    val intent = Intent.parseUri(target, Intent.URI_INTENT_SCHEME)
-                    startActivity(intent)
-                    true
-                } catch (_: Exception) {
-                    true
-                }
+                val req = request ?: return false
+                return handleSpecialUrl(view, req.url, req.hasGesture())
             }
 
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                if (!isAdBlockOn) return super.shouldInterceptRequest(view, request)
-                val reqUrl = request?.url?.toString()?.lowercase() ?: return null
-                val host = request.url?.host?.lowercase() ?: ""
+                val req = request ?: return null
+                if (!isAdBlockOn || req.isForMainFrame) {
+                    return super.shouldInterceptRequest(view, request)
+                }
+                val reqUrl = req.url.toString().lowercase()
+                val host = req.url.host?.lowercase().orEmpty()
                 if (isBlocked(host, reqUrl)) {
                     val count = blockedCount.incrementAndGet()
                     runOnUiThread { shieldText.text = "🛡️$count" }
-                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    return WebResourceResponse(
+                        "text/plain", "utf-8", 204, "No Content",
+                        emptyMap(), ByteArrayInputStream(ByteArray(0))
+                    )
                 }
                 return super.shouldInterceptRequest(view, request)
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (view == currentWebView() && !url.isNullOrEmpty() && !urlInput.hasFocus()) {
+                    urlInput.setText(url)
+                }
+                injectPageEnhancements(view)
+            }
+
             override fun onPageFinished(view: WebView?, finishedUrl: String?) {
                 super.onPageFinished(view, finishedUrl)
-                if (view == currentWebView() && !finishedUrl.isNullOrEmpty()) {
+                if (view == currentWebView() && !finishedUrl.isNullOrEmpty() && !urlInput.hasFocus()) {
                     urlInput.setText(finishedUrl)
                 }
                 injectPageEnhancements(view)
             }
-        }
 
-        tabs.add(wv)
-        switchToTab(tabs.size - 1)
-        wv.loadUrl(url)
+            // WebView process crash hone par app band na ho
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                val dead = view as? AetherWebView
+                if (dead != null) {
+                    webContainer.post {
+                        toast("Tab crash ho gaya, band kar diya")
+                        closeTab(dead)
+                    }
+                }
+                return true
+            }
+        }
     }
+
+    /**
+     * true = handle ho gaya (WebView ko load nahi karna), false = WebView normal load kare.
+     */
+    private fun handleSpecialUrl(view: WebView?, uri: Uri, hasGesture: Boolean): Boolean {
+        val scheme = uri.scheme?.lowercase() ?: return false
+        when (scheme) {
+            "http", "https", "about", "data", "blob", "javascript" -> return false
+            "file", "content" -> return true
+        }
+        // Bina user click ke koi app mat kholo (redirect/popup ads)
+        if (!hasGesture) return true
+
+        return try {
+            val intent = if (scheme == "intent") {
+                Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+            } else {
+                Intent(Intent.ACTION_VIEW, uri)
+            }
+            // Security: sirf VIEW, sirf BROWSABLE, koi explicit component/selector nahi
+            if (intent.action != null && intent.action != Intent.ACTION_VIEW) return true
+            intent.addCategory(Intent.CATEGORY_BROWSABLE)
+            intent.component = null
+            intent.selector = null
+
+            val fallback = intent.getStringExtra("browser_fallback_url")
+            try {
+                startActivity(intent)
+            } catch (_: Exception) {
+                if (fallback != null && (fallback.startsWith("https://") || fallback.startsWith("http://"))) {
+                    view?.loadUrl(fallback)
+                } else {
+                    toast("Is link ke liye app nahi mili")
+                }
+            }
+            true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun isBlocked(host: String, url: String): Boolean {
+        if (host.isEmpty()) return false
+        if (adHosts.any { host == it || host.endsWith(".$it") }) return true
+        return adKeywords.any { url.contains(it) }
+    }
+
+    private fun injectPageEnhancements(view: WebView?) {
+        if (view == null) return
+
+        val bgScript = if (isBgPlayOn) """
+            (function(){
+              if (window.__aetherBg) return;
+              window.__aetherBg = true;
+              try {
+                Object.defineProperty(document, 'hidden', { get: function(){ return false; }, configurable: true });
+                Object.defineProperty(document, 'visibilityState', { get: function(){ return 'visible'; }, configurable: true });
+                ['visibilitychange','webkitvisibilitychange'].forEach(function(n){
+                  window.addEventListener(n, function(e){ e.stopImmediatePropagation(); }, true);
+                });
+              } catch(e) {}
+            })();
+        """ else ""
+
+        val adScript = if (isAdBlockOn) """
+            (function(){
+              var st = document.getElementById('aether-ad-style') || document.createElement('style');
+              st.id = 'aether-ad-style';
+              st.innerHTML = 'ins.adsbygoogle,[id*="google_ads"],[class*="ad-banner"],ytm-promoted-sparkles-web-renderer,ytm-ad-slot-renderer,.ad-container,.ytp-ad-overlay-container{display:none!important;}';
+              (document.head || document.documentElement).appendChild(st);
+              if (location.hostname.indexOf('youtube.com') !== -1 && !window.__aetherYtTimer) {
+                window.__aetherYtTimer = setInterval(function(){
+                  var ad = document.querySelector('.ad-showing');
+                  var video = document.querySelector('video');
+                  if (ad && video && isFinite(video.duration) && video.duration > 0) {
+                    if (!video.muted) { video.muted = true; window.__aetherMutedAd = true; }
+                    video.currentTime = video.duration;
+                  } else if (!ad && video && window.__aetherMutedAd) {
+                    video.muted = false;
+                    window.__aetherMutedAd = false;
+                  }
+                  var skip = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
+                  if (skip) skip.click();
+                }, 400);
+              }
+            })();
+        """ else ""
+
+        // Liquid Glass CSS: sirf YouTube bottom bar par.
+        // Google ke header/menu (3-line, 9-dots) ko touch nahi karte, isliye overlap bug nahi aayega.
+        val glassScript = """
+            (function(){
+              if (location.hostname.indexOf('youtube.com') === -1) return;
+              var id = 'aether-glass-style';
+              var old = document.getElementById(id);
+              if (!${isLiquidGlass}) { if (old) old.remove(); return; }
+              var st = old || document.createElement('style');
+              st.id = id;
+              st.innerHTML = 'ytm-pivot-bar-renderer{background:rgba(8,12,22,0.55)!important;-webkit-backdrop-filter:blur(18px) saturate(160%);backdrop-filter:blur(18px) saturate(160%);border-top:1px solid rgba(255,255,255,0.12)!important;}';
+              (document.head || document.documentElement).appendChild(st);
+            })();
+        """
+
+        view.evaluateJavascript("$bgScript\n$adScript\n$glassScript", null)
+    }
+
+    // ───────────────────────── Fullscreen video ─────────────────────────
+
+    private fun enterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback?) {
+        if (customView != null) {
+            callback?.onCustomViewHidden()
+            return
+        }
+        customView = view
+        customViewCallback = callback
+        fullscreenContainer.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
+        fullscreenContainer.visibility = View.VISIBLE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        setImmersive(true)
+    }
+
+    private fun exitFullscreen() {
+        if (customView == null) return
+        val cb = customViewCallback
+        customView = null
+        customViewCallback = null
+        fullscreenContainer.removeAllViews()
+        fullscreenContainer.visibility = View.GONE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        setImmersive(false)
+        cb?.onCustomViewHidden()
+    }
+
+    private fun setImmersive(on: Boolean) {
+        val c = WindowInsetsControllerCompat(window, window.decorView)
+        if (on) {
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            c.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            c.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    // ───────────────────────── URL input / search ─────────────────────────
+
+    private fun searchUrl(query: String): String {
+        val q = URLEncoder.encode(query, "UTF-8")
+        return if (useGoogleSearch) "https://www.google.com/search?q=$q" else "https://duckduckgo.com/?q=$q"
+    }
+
+    private fun loadInput(raw: String) {
+        val t = raw.trim()
+        if (t.isEmpty()) return
+        val url = when {
+            t.startsWith("http://", true) || t.startsWith("https://", true) -> t
+            !t.contains(' ') && Patterns.WEB_URL.matcher(t).matches() -> "https://$t"
+            else -> searchUrl(t)
+        }
+        currentWebView()?.loadUrl(url)
+        urlInput.clearFocus()
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(urlInput.windowToken, 0)
+    }
+
+    // ───────────────────────── Downloads ─────────────────────────
 
     private fun startDownload(
         url: String,
@@ -437,11 +862,29 @@ class MainActivity : AppCompatActivity() {
         contentDisposition: String?,
         mimeType: String?
     ) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            toast("Direct download link nahi hai")
+            return
+        }
+        // Android 9 aur purane: runtime storage permission zaroori
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingDownload = PendingDownload(url, userAgent, contentDisposition, mimeType)
+            storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        enqueueDownload(url, userAgent, contentDisposition, mimeType)
+    }
+
+    private fun enqueueDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
         try {
-            if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                Toast.makeText(this, "Direct download link nahi hai", Toast.LENGTH_SHORT).show()
-                return
-            }
             val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
             val request = DownloadManager.Request(Uri.parse(url)).apply {
                 if (!mimeType.isNullOrEmpty()) setMimeType(mimeType)
@@ -455,9 +898,9 @@ class MainActivity : AppCompatActivity() {
             }
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             dm.enqueue(request)
-            Toast.makeText(this, "Downloading: $fileName", Toast.LENGTH_LONG).show()
+            toast("Downloading: $fileName", long = true)
         } catch (e: Exception) {
-            Toast.makeText(this, "Download error: ${e.message}", Toast.LENGTH_SHORT).show()
+            toast("Download error: ${e.message}")
         }
     }
 
@@ -465,404 +908,212 @@ class MainActivity : AppCompatActivity() {
         try {
             startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
         } catch (_: Exception) {
-            Toast.makeText(this, "Phone ke File Manager > Downloads me dekhein", Toast.LENGTH_SHORT).show()
+            toast("Phone ke File Manager > Downloads me dekhein")
         }
     }
 
-    private fun injectPageEnhancements(view: WebView?) {
-        val bgScript = if (isBgPlayOn) """
-            try {
-                Object.defineProperty(document, 'hidden', { get: function() { return false; }, configurable: true });
-                Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true });
-                window.addEventListener('visibilitychange', function(e){ e.stopImmediatePropagation(); }, true);
-            } catch(e) {}
-        """ else ""
+    // ───────────────────────── Panic wipe ─────────────────────────
 
-        val adScript = if (isAdBlockOn) """
-            var adStyle = document.getElementById('aether-ad-style') || document.createElement('style');
-            adStyle.id = 'aether-ad-style';
-            adStyle.innerHTML = 'ins.adsbygoogle,[id*="google_ads"],[class*="ad-banner"],[class*="sponsored"],ytm-promoted-sparkles-web-renderer,ytm-ad-slot-renderer,.ad-container,.ytp-ad-overlay-container{display:none!important;}';
-            document.head && document.head.appendChild(adStyle);
-            if (location.hostname.includes('youtube.com') && !window.__aetherYtTimer) {
-                window.__aetherYtTimer = setInterval(function(){
-                    var ad = document.querySelector('.ad-showing');
-                    var video = document.querySelector('video');
-                    if (ad && video && !isNaN(video.duration)) {
-                        if (!video.muted) { video.muted = true; window.__aetherMutedAd = true; }
-                        if (video.duration > 0) video.currentTime = video.duration;
-                    } else if (!ad && video && window.__aetherMutedAd) {
-                        video.muted = false;
-                        window.__aetherMutedAd = false;
-                    }
-                    var skip = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
-                    if (skip) skip.click();
-                }, 400);
+    private fun panicWipe() {
+        AlertDialog.Builder(this)
+            .setTitle("Panic Wipe")
+            .setMessage("Sab tabs, cookies, history aur cache delete ho jayenge. Continue?")
+            .setPositiveButton("Wipe") { _, _ -> doWipe() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun doWipe() {
+        hideOverlay()
+        val old = tabs.toList()
+        tabs.clear()
+        old.forEach {
+            it.clearCache(true)
+            it.clearHistory()
+            destroyWebView(it)
+        }
+        CookieManager.getInstance().apply {
+            removeAllCookies(null)
+            flush()
+        }
+        WebStorage.getInstance().deleteAllData()
+        blockedCount.set(0)
+        shieldText.text = "🛡️0"
+        createNewTab(getHomeUrl())
+        toast("Sab clear ho gaya ✅")
+    }
+
+    // ───────────────────────── Overlay panels ─────────────────────────
+
+    private fun showOverlay(card: View) {
+        overlayPanel.removeAllViews()
+        overlayPanel.addView(card)
+        overlayPanel.visibility = View.VISIBLE
+        setBackgroundBlur(true)
+    }
+
+    private fun hideOverlay() {
+        overlayPanel.visibility = View.GONE
+        overlayPanel.removeAllViews()
+        setBackgroundBlur(false)
+    }
+
+    // RenderEffect sirf Android 12+ (API 31) par chalta hai
+    private fun setBackgroundBlur(on: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        mainLayout.setRenderEffect(
+            if (on && isLiquidGlass) RenderEffect.createBlurEffect(16f, 16f, Shader.TileMode.CLAMP)
+            else null
+        )
+    }
+
+    private fun makePanelCard(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = makePillDrawable(
+                if (isLiquidGlass) "#E6101828" else "#FF111827", "#33FFFFFF", 24
+            )
+            layoutParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
+                setMargins(dp(12), 0, dp(12), dp(12))
             }
-        """ else ""
-
-        // Clean Liquid Glass CSS (Google 3-line menu & 9-dots Apps menu overlap bug completely fixed)
-        val glassCss = "ytm-pivot-bar-renderer{backdrop-filter:blur(18px) saturate(170%)!important;-webkit-backdrop-filter:blur(18px) saturate(170%)!important;background:rgba(15,23,42,0.75)!important;border-top:1px solid rgba(255,255,255,0.14)!important;}ytm-mobile-topbar-renderer{background:rgba(15,23,42,0.82)!important;border-bottom:1px solid rgba(255,255,255,0.12)!important;}ytm-rich-item-renderer,ytm-video-with-context-renderer{margin:8px!important;padding:6px!important;border-radius:18px!important;background:rgba(30,41,59,0.45)!important;border:1px solid rgba(255,255,255,0.12)!important;}img,video,.video-thumbnail-container-large{border-radius:14px!important;}.RNNXgb{border-radius:26px!important;background:rgba(30,41,59,0.78)!important;border:1px solid rgba(56,189,248,0.35)!important;box-shadow:0 6px 18px rgba(0,0,0,0.25)!important;}"
-
-        val glassScript = if (isLiquidGlass) """
-            var gStyle = document.getElementById('aether-glass-style') || document.createElement('style');
-            gStyle.id = 'aether-glass-style';
-            gStyle.innerHTML = '$glassCss';
-            document.head && document.head.appendChild(gStyle);
-        """ else """
-            var oldG = document.getElementById('aether-glass-style');
-            if (oldG) oldG.remove();
-        """
-
-        view?.evaluateJavascript("(function(){ $bgScript $adScript $glassScript })();", null)
-    }
-
-    private fun switchToTab(index: Int) {
-        if (index !in tabs.indices) return
-        currentTabIndex = index
-        webContainer.removeAllViews()
-        val active = tabs[currentTabIndex]
-        webContainer.addView(active)
-        urlInput.setText(active.url ?: "")
-        tabCountBtn.text = "${tabs.size}"
-    }
-
-    private fun closeTab(index: Int) {
-        if (index !in tabs.indices) return
-        tabs[index].destroy()
-        tabs.removeAt(index)
-        if (tabs.isEmpty()) {
-            createNewTab(getHomeUrl())
-        } else {
-            val nextIdx = (index - 1).coerceAtLeast(0)
-            switchToTab(nextIdx)
+            isClickable = true // card par tap overlay ko band na kare
         }
-        tabCountBtn.text = "${tabs.size}"
+    }
+
+    private fun panelTitle(text: String): TextView {
+        return TextView(this).apply {
+            this.text = text
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(8))
+        }
+    }
+
+    private fun makeSwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+            })
+            addView(Switch(this@MainActivity).apply {
+                isChecked = checked
+                setOnCheckedChangeListener { _, on -> onChange(on) }
+            })
+        }
     }
 
     private fun showSettingsPanel() {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(22), dp(22), dp(22))
-            background = makeGlassCardDrawable()
-            isClickable = true
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            ).apply {
-                marginStart = dp(20)
-                marginEnd = dp(20)
-            }
-        }
+        val card = makePanelCard()
+        card.addView(panelTitle("⚙ Settings"))
 
-        val title = TextView(this).apply {
-            text = "✨ AETHER Settings"
-            setTextColor(Color.WHITE)
-            textSize = 18f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 0, dp(14))
-        }
-        card.addView(title)
-
-        card.addView(makeSwitchRow("💧 Liquid Glass UI", isLiquidGlass) { checked ->
-            isLiquidGlass = checked
-            prefs.edit().putBoolean("liquid_glass", checked).apply()
+        card.addView(makeSwitchRow("Liquid Glass UI", isLiquidGlass) { on ->
+            isLiquidGlass = on
+            prefs.edit().putBoolean("liquid_glass", on).apply()
             applyTheme()
-            tabs.forEach { injectPageEnhancements(it) }
+            card.background = makePillDrawable(if (on) "#E6101828" else "#FF111827", "#33FFFFFF", 24)
+            setBackgroundBlur(true)
+            currentWebView()?.let { injectPageEnhancements(it) }
         })
 
-        card.addView(makeSwitchRow("🧭 iPhone Safari Mode", isSafariMode) { checked ->
-            isSafariMode = checked
-            prefs.edit().putBoolean("safari_mode", checked).apply()
-            tabs.forEach { applyUserAgent(it) }
+        card.addView(makeSwitchRow("Ad Block", isAdBlockOn) { on ->
+            isAdBlockOn = on
+            prefs.edit().putBoolean("ad_block", on).apply()
             currentWebView()?.reload()
         })
 
-        card.addView(makeSwitchRow("🛡️ Ad-Blocker & YT Skip", isAdBlockOn) { checked ->
-            isAdBlockOn = checked
-            prefs.edit().putBoolean("ad_block", checked).apply()
+        card.addView(makeSwitchRow("Background Play", isBgPlayOn) { on ->
+            isBgPlayOn = on
+            prefs.edit().putBoolean("bg_play", on).apply()
+            tabs.forEach { it.bgPlayEnabled = on }
+            currentWebView()?.reload()
         })
 
-        card.addView(makeSwitchRow("🎵 Background Play", isBgPlayOn) { checked ->
-            isBgPlayOn = checked
-            prefs.edit().putBoolean("bg_play", checked).apply()
-            tabs.forEach { it.bgPlayEnabled = checked }
+        card.addView(makeSwitchRow("Google Search (off = DuckDuckGo)", useGoogleSearch) { on ->
+            useGoogleSearch = on
+            prefs.edit().putBoolean("use_google", on).apply()
         })
 
-        card.addView(makeSwitchRow("🔍 Google Default Search", useGoogleSearch) { checked ->
-            useGoogleSearch = checked
-            prefs.edit().putBoolean("use_google", checked).apply()
+        card.addView(makeSwitchRow("Safari Mode (iPhone user agent)", isSafariMode) { on ->
+            isSafariMode = on
+            prefs.edit().putBoolean("safari_mode", on).apply()
+            tabs.forEach { applyUserAgent(it) }
+            currentWebView()?.reload()
         })
-
-        val downloadsBtn = makeGlassBtn("📂 Open Downloads (Install APKs)") {
-            hideOverlay()
-            openDownloads()
-        }.apply {
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) }
-        }
-        card.addView(downloadsBtn)
-
-        val closeBtn = makeGlassBtn("Done") { hideOverlay() }.apply {
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
-        }
-        card.addView(closeBtn)
 
         showOverlay(card)
     }
 
     private fun showTabsPanel() {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(20))
-            background = makeGlassCardDrawable()
-            isClickable = true
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            ).apply {
-                marginStart = dp(20)
-                marginEnd = dp(20)
-            }
-        }
+        val card = makePanelCard()
+        card.addView(panelTitle("Tabs (${tabs.size})"))
 
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(14))
-        }
-
-        val title = TextView(this).apply {
-            text = "📑 Open Tabs (${tabs.size})"
-            setTextColor(Color.WHITE)
-            textSize = 17f
-            typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        val newTabBtn = makeGlassBtn("+ New Tab") {
-            hideOverlay()
-            createNewTab(getHomeUrl())
-        }
-
-        header.addView(title)
-        header.addView(newTabBtn)
-        card.addView(header)
-
-        val scrollView = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        val listLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        for (i in tabs.indices) {
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tabs.forEachIndexed { i, wv ->
+            val title = wv.title?.takeIf { it.isNotBlank() } ?: wv.url ?: "New Tab"
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                background = makePillDrawable(
-                    if (i == currentTabIndex) "#4D38BDF8" else "#26FFFFFF",
-                    if (i == currentTabIndex) "#9938BDF8" else "#40FFFFFF",
-                    22
-                )
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8) }
-            }
-
-            val tabLabel = TextView(this).apply {
-                val tabTitle = tabs[i].title?.take(28) ?: "Tab ${i + 1}"
-                text = if (i == currentTabIndex) "● $tabTitle" else tabTitle
-                setTextColor(Color.WHITE)
-                textSize = 14f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(dp(12), dp(10), dp(8), dp(10))
+                background = if (i == currentTabIndex)
+                    makePillDrawable("#33FFFFFF", "#66FFFFFF", 14)
+                else
+                    makePillDrawable("#14FFFFFF", "#1AFFFFFF", 14)
+                layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(6) }
                 setOnClickListener {
                     switchToTab(i)
                     hideOverlay()
                 }
             }
-
-            val closeTabBtn = TextView(this).apply {
+            row.addView(TextView(this).apply {
+                text = title
+                setTextColor(Color.WHITE)
+                textSize = 14f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+            })
+            row.addView(TextView(this).apply {
                 text = "✕"
-                setTextColor(Color.parseColor("#F87171"))
-                textSize = 15f
-                setPadding(dp(10), dp(2), dp(6), dp(2))
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 16f
+                setPadding(dp(12), dp(4), dp(12), dp(4))
                 setOnClickListener {
-                    closeTab(i)
-                    hideOverlay()
-                    if (tabs.isNotEmpty()) showTabsPanel()
+                    closeTab(wv)
+                    showTabsPanel() // list refresh
                 }
-            }
-
-            row.addView(tabLabel)
-            row.addView(closeTabBtn)
-            listLayout.addView(row)
+            })
+            list.addView(row)
         }
 
-        scrollView.addView(listLayout)
-        card.addView(scrollView)
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                MATCH,
+                if (tabs.size > 6) (resources.displayMetrics.heightPixels * 0.5).toInt() else WRAP
+            )
+            addView(list)
+        }
+        card.addView(scroll)
+
+        card.addView(TextView(this).apply {
+            text = "+ New Tab"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(4))
+            setOnClickListener {
+                createNewTab(getHomeUrl())
+                hideOverlay()
+            }
+        })
+
         showOverlay(card)
     }
-
-    private fun showOverlay(content: View) {
-        if (isLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            mainLayout.setRenderEffect(
-                RenderEffect.createBlurEffect(28f, 28f, Shader.TileMode.CLAMP)
-            )
-        }
-        overlayPanel.removeAllViews()
-        overlayPanel.addView(content)
-        overlayPanel.alpha = 0f
-        overlayPanel.visibility = View.VISIBLE
-        overlayPanel.animate().alpha(1f).setDuration(200).start()
-    }
-
-    private fun hideOverlay() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            mainLayout.setRenderEffect(null)
-        }
-        overlayPanel.animate().alpha(0f).setDuration(160).withEndAction {
-            overlayPanel.visibility = View.GONE
-            overlayPanel.removeAllViews()
-        }.start()
-    }
-
-    private fun applyTheme() {
-        if (isLiquidGlass) {
-            val bgGrad = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#0B132B"), Color.parseColor("#080C16"))
-            )
-            mainLayout.background = bgGrad
-            topBar.background = makePillDrawable("#2EFFFFFF", "#5538BDF8", 28)
-            bottomDock.background = makePillDrawable("#2EFFFFFF", "#5538BDF8", 28)
-            urlInput.background = makePillDrawable("#33000000", "#40FFFFFF", 20)
-        } else {
-            mainLayout.setBackgroundColor(Color.parseColor("#0B0F17"))
-            topBar.background = makePillDrawable("#111827", "#1F2937", 14)
-            bottomDock.background = makePillDrawable("#111827", "#1F2937", 14)
-            urlInput.background = makePillDrawable("#1F2937", "#374151", 12)
-        }
-    }
-
-    private fun makeGlassCardDrawable(): GradientDrawable {
-        return GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(28).toFloat()
-            setColor(Color.parseColor(if (isLiquidGlass) "#CC11192C" else "#111827"))
-            setStroke(dp(1), Color.parseColor(if (isLiquidGlass) "#6638BDF8" else "#374151"))
-        }
-    }
-
-    private fun makePillDrawable(fillHex: String, strokeHex: String, radiusDp: Int = 22): GradientDrawable {
-        return GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(radiusDp).toFloat()
-            setColor(Color.parseColor(fillHex))
-            setStroke(dp(1), Color.parseColor(strokeHex))
-        }
-    }
-
-    private fun makeSwitchRow(label: String, initial: Boolean, onToggle: (Boolean) -> Unit): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(9), 0, dp(9))
-            val tv = TextView(this@MainActivity).apply {
-                text = label
-                setTextColor(Color.parseColor("#F1F5F9"))
-                textSize = 15f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val sw = Switch(this@MainActivity).apply {
-                isChecked = initial
-                setOnCheckedChangeListener { _, isChecked -> onToggle(isChecked) }
-            }
-            addView(tv)
-            addView(sw)
-        }
-    }
-
-    private fun makeGlassBtn(symbol: String, onClick: () -> Unit): TextView {
-        val btn = TextView(this).apply {
-            text = symbol
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            gravity = Gravity.CENTER
-            background = makePillDrawable("#2BFFFFFF", "#4DFFFFFF", 20)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(5) }
-            setOnClickListener { onClick() }
-        }
-        applySpringTouch(btn)
-        return btn
-    }
-
-    private fun makeChipBtn(label: String, onClick: () -> Unit): TextView {
-        val btn = TextView(this).apply {
-            text = label
-            setTextColor(Color.parseColor("#E0F2FE"))
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            background = makePillDrawable("#2638BDF8", "#5538BDF8", 16)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(4) }
-            setOnClickListener { onClick() }
-        }
-        applySpringTouch(btn)
-        return btn
-    }
-
-    private fun isBlocked(host: String, fullUrl: String): Boolean {
-        if (adHosts.any { host == it || host.endsWith(".$it") }) return true
-        return adKeywords.any { fullUrl.contains(it) }
-    }
-
-    private fun loadInput(raw: String) {
-        val text = raw.trim()
-        if (text.isEmpty()) return
-        val targetUrl = when {
-            text.startsWith("http://") || text.startsWith("https://") -> text
-            text.contains(".") && !text.contains(" ") -> "https://$text"
-            useGoogleSearch -> "https://www.google.com/search?q=${URLEncoder.encode(text, "UTF-8")}"
-            else -> "https://duckduckgo.com/?q=${URLEncoder.encode(text, "UTF-8")}"
-        }
-        currentWebView()?.loadUrl(targetUrl)
-    }
-
-    private fun panicWipe() {
-        currentWebView()?.apply {
-            clearCache(true)
-            clearHistory()
-            clearFormData()
-        }
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
-        WebStorage.getInstance().deleteAllData()
-        blockedCount.set(0)
-        shieldText.text = "🛡️0"
-        Toast.makeText(this, "AETHER Wiped & Clean", Toast.LENGTH_SHORT).show()
-        loadInput(getHomeUrl())
-    }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }
