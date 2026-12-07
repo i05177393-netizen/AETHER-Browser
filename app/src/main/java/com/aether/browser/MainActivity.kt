@@ -195,8 +195,20 @@ class MainActivity : AppCompatActivity() {
                 val hideAdsJs = """
                     (function(){
                         var s = document.createElement('style');
-                        s.innerHTML = 'ins.adsbygoogle,[id*="google_ads"],[class*="ad-banner"],[class*="sponsored"]{display:none!important;}';
+                        s.innerHTML = 'ins.adsbygoogle,[id*="google_ads"],[class*="ad-banner"],[class*="sponsored"],ytm-promoted-sparkles-web-renderer,ytm-ad-slot-renderer,.ad-container,.ytp-ad-overlay-container{display:none!important;}';
                         document.head && document.head.appendChild(s);
+                        if (location.hostname.includes('youtube.com')) {
+                            setInterval(function(){
+                                var ad = document.querySelector('.ad-showing');
+                                var video = document.querySelector('video');
+                                if (ad && video && !isNaN(video.duration)) {
+                                    video.muted = true;
+                                    video.currentTime = video.duration;
+                                }
+                                var skip = document.querySelector('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button');
+                                if (skip) skip.click();
+                            }, 500);
+                        }
                     })();
                 """.trimIndent()
                 view?.evaluateJavascript(hideAdsJs, null)
