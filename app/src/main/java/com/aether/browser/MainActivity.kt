@@ -656,7 +656,87 @@ class MainActivity : AppCompatActivity() {
                 resultMsg.sendToTarget()
                 return true
             }
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                val req = request ?: return
+                runOnUiThread {
+                    val needed = mutableListOf<String>()
+                    val supported = mutableListOf<String>()
+                    req.resources.forEach { res ->
+                        when (res) {
+                            PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                                supported.add(res)
+                                needed.add(Manifest.permission.CAMERA)
+                            }
+                            PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                                supported.add(res)
+                                needed.add(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+                    }
+                    if (supported.isEmpty()) {
+                        req.deny()
+                        return@runOnUiThread
+                    }
+                    val host = req.origin.host ?: "Website"
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Permission chahiye")
+                        .setMessage("$host camera/mic use karna chahta hai. Allow karein?")
+                        .setPositiveButton("Allow") { _, _ ->
+                            val missing = needed.filter {
+                                ContextCompat.checkSelfPermission(this@MainActivity, it) !=
+                                    PackageManager.PERMISSION_GRANTED
+                            }
+                            if (missing.isEmpty()) {
+                                req.grant(supported.toTypedArray())
+                            } else {
+                                pendingWebRequest?.deny()
+                                pendingWebRequest = req
+                                pendingWebResources = supported.toTypedArray()
+                                webPermLauncher.launch(missing.toTypedArray())
+                            }
+                        }
+                        .setNegativeButton("Deny") { _, _ -> req.deny() }
+                        .setOnCancelListener { req.deny() }
+                        .show()
+                }
+            }
 
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: GeolocationPermissions.Callback?
+            ) {
+                if (origin == null || callback == null) {
+                    callback?.invoke(origin, false, false)
+                    return
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Location permission")
+                    .setMessage("$origin aapki location janna chahta hai. Allow karein?")
+                    .setPositiveButton("Allow") { _, _ ->
+                        val fine = ContextCompat.checkSelfPermission(
+                            this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        val coarse = ContextCompat.checkSelfPermission(
+                            this@MainActivity, Manifest.permission.ACCESS_COARSE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (fine || coarse) {
+                            callback.invoke(origin, true, false)
+                        } else {
+                            pendingGeoCallback?.invoke(pendingGeoOrigin, false, false)
+                            pendingGeoOrigin = origin
+                            pendingGeoCallback = callback
+                            geoPermLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                )
+                            )
+                        }
+                    }
+                    .setNegativeButton("Deny") { _, _ -> callback.invoke(origin, false, false) }
+                    .setOnCancelListener { callback.invoke(origin, false, false) }
+                    .show()
+            }
             override fun onCloseWindow(window: WebView?) {
                 (window as? AetherWebView)?.let { w -> webContainer.post { closeTab(w) } }
             }
