@@ -714,6 +714,7 @@ class MainActivity : AppCompatActivity() {
             intent.addCategory(Intent.CATEGORY_BROWSABLE)
             intent.component = null
             intent.selector = null
+            intent.flags = 0
 
             val fallback = intent.getStringExtra("browser_fallback_url")
             try {
